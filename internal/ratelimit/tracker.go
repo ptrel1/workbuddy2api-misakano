@@ -546,7 +546,12 @@ func (t *Tracker) RowOf(realm, model string) (Row, bool) {
 func (t *Tracker) NextChainTarget(realm, model string, tried map[string]bool) string {
 	steps, _ := t.ChainOf(realm, model)
 	for _, s := range steps {
-		if tried[s.Model] || sameModel(s.Model, model) {
+		if tried[s.Model] {
+			continue
+		}
+		// 同域同名才算「原地打转」；跨域同名是有效目标
+		// （cn 的 v4.1 限流 → global:deepseek-v4.1-flash 仍走 v4.1 额度）。
+		if sameRealmModel(s.Model, model, realm) {
 			continue
 		}
 		return s.Model

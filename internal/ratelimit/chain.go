@@ -69,7 +69,7 @@ func manualChain(l ModelLimit, realm, model string, rates map[string]string) []S
 	}
 	out := make([]Step, 0, len(l.Chain))
 	for _, name := range l.Chain {
-		if sameModel(name, model) {
+		if sameRealmModel(name, model, realm) {
 			continue // 自己不能当自己的降级目标，否则 6004 会原地打转
 		}
 		out = append(out, makeStep(name, realm, rates, "手动指定"))
@@ -179,6 +179,22 @@ func bareFor(name, realm string) string {
 // sameModel 判断两个模型名是否指向同一个模型（忽略域前缀与大小写）。
 func sameModel(a, b string) bool {
 	return strings.EqualFold(bareName(a), bareName(b))
+}
+
+// sameRealmModel 判断两个模型名是否指向「同一域的同一个模型」。
+// 无域前缀按 defaultRealm 计；跨域同名（cn:x 与 global:x）不算同一个目标 ——
+// 降级链里跨域同名的步骤（cn v4.1 → global:deepseek-v4.1-flash）必须保留。
+func sameRealmModel(a, b, defaultRealm string) bool {
+	ra, ba := realmModelOf(a, defaultRealm)
+	rb, bb := realmModelOf(b, defaultRealm)
+	return ra == rb && strings.EqualFold(ba, bb)
+}
+
+func realmModelOf(name, defaultRealm string) (string, string) {
+	if r, bare, ok := splitModel(name); ok {
+		return r, bare
+	}
+	return normalizeRealm(defaultRealm), strings.TrimSpace(name)
 }
 
 func bareName(name string) string {

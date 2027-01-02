@@ -136,3 +136,17 @@ func TestBareForCrossRealm(t *testing.T) {
 		t.Errorf("跨域目标应保留全名（页面据此提示跨域降级），得到 %q", got)
 	}
 }
+
+// TestChainCrossRealmSameNameKept：链里跨域同名（cn m1 → global:m1）是有效目标，
+// 不能被 sameModel（忽略域前缀）当成「自己」剔除——那正是「先用国际站 v4.1 额度」的写法。
+func TestChainCrossRealmSameNameKept(t *testing.T) {
+	l := Normalize(ModelLimit{Chain: []string{"global:m1", "cn:m2"}})
+	steps, src := Chain(l, "cn", "m1", nil, nil, nil)
+	if src != ChainSourceManual || len(steps) != 2 || steps[0].Model != "global:m1" || steps[1].Model != "cn:m2" {
+		t.Fatalf("跨域同名目标应保留，得到 %+v / %q", steps, src)
+	}
+	// 同域同名仍要剔除（否则 6004 原地打转）
+	if steps2, _ := Chain(Normalize(ModelLimit{Chain: []string{"cn:m1"}}), "cn", "m1", nil, nil, nil); len(steps2) != 0 {
+		t.Fatalf("同域同名应被剔除，得到 %+v", steps2)
+	}
+}

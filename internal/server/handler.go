@@ -1598,6 +1598,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 当前选中账号的域（空 = 尚未选号或选号失败）。fallbackTo 用它判定是否借调、
 	// 改查账号域前缀键；每轮选号前清零，选中后写入 acct.Realm()。
 	activeAcctRealm := ""
+	// targetRealmFor / targetBare：降级目标可带域前缀（跨域降级，如 cn 的 v4.1 →
+	// global:deepseek-v4.1-flash）。带前缀按前缀取域、剥前缀得裸名；无前缀 = 当前域内
+	// 的等价模型，域沿用 def（既有语义）。上游只认裸名，出站 body 必须写 targetBare。
+	targetRealmFor := func(to, def string) string {
+		if r, b := upstream.SplitRealmPrefix(to); b != to {
+			return r
+		}
+		return def
+	}
+	targetBare := func(to string) string {
+		_, b := upstream.SplitRealmPrefix(to)
+		return b
+	}
 	// poolQuotaPair：deepseek-v4.1-flash → deepseek-v4-flash 这一对额外要求「本域账号
 	// 全部处于该模型的 6004 冷却中」才降级（issue #306）。v4.1 的免费窗口是按账号 24h
 	// 各算各的，一个号用完不等于全池用完——只为它降级会把别的号还留着的额度作废。
@@ -1608,7 +1621,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if realm != "cn" || (activeAcctRealm != "" && activeAcctRealm != realm) {
 			return false
 		}
-		return curModel == "deepseek-v4.1-flash" && to == "deepseek-v4-flash"
+		return curModel == "deepseek-v4.1-flash" && targetBare(to) == "deepseek-v4-flash"
 	}
 	// fallbackTried 按账号记录本请求**已试过的降级目标**，防 A→B→A 循环。
 	// 不能全局一张表：A 在 M 上 6004 后把 T1/T2 都试过，B 在 M 上再 6004 时
@@ -1663,9 +1676,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			effRealm = acctRealm
 		}
 		if tr := h.cfg.ModelLimits; tr != nil {
-			if to := tr.NextChainTarget(effRealm, bareModel, chainTried); to != "" && to != curModel &&
-				h.allowedModel(effRealm, to) && !h.hiddenModel(effRealm, to) {
-				return to
+			if to := tr.NextChainTarget(effRealm, bareModel, chainTried); to != "" && to != curModel {
+				// 目标可带域前缀（跨域降级）：白/黑名单按**目标域 + 裸名**查
+				// （allowedModel/hiddenModel 是 realm:bare 索引，带前缀查不到）。
+				tR, tB := targetRealmFor(to, effRealm), targetBare(to)
+				if (tR != routeRealm || tB != curModel) &&
+					h.allowedModel(tR, tB) && !h.hiddenModel(tR, tB) {
+					return to
+				}
 			}
 		}
 		// 二、退回 pool.model_fallback 表（老机制，语义不变）。
@@ -1685,7 +1703,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 老表是逐级映射（M→T1→T2），从**当前出站模型**查才能走完多级；
 		// 策略链则锚在 bareModel（见上）。两者语义不同，不能共用一个 key。
 		to, _ := fallbackLookup(m, realm, acctRealm, curModel)
-		if to == "" || to == curModel || tried[to] || !h.allowedModel(effRealm, to) || h.hiddenModel(effRealm, to) {
+		if to == "" || to == curModel || tried[to] {
+			return ""
+		}
+		// 同 chain：目标可带域前缀，白/黑名单按目标域 + 裸名查。
+		tR, tB := targetRealmFor(to, effRealm), targetBare(to)
+		if (tR == routeRealm && tB == curModel) || !h.allowedModel(tR, tB) || h.hiddenModel(tR, tB) {
 			return ""
 		}
 		return to
@@ -1697,13 +1720,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if to == "" || to == curModel {
 			return false
 		}
-		curModel = to
+		// 目标可带域前缀（跨域降级）：上游只认裸名 → body 写裸名；域切换落到 routeRealm
+		// （后续 PickExcludingForRealm 按 routeRealm 选号）。
+		tR, tB := routeRealm, to
+		if r, b := upstream.SplitRealmPrefix(to); b != to {
+			tR, tB = r, b
+		}
+		if tB == curModel && tR == routeRealm {
+			return false
+		}
+		curModel = tB
+		if tR != "" {
+			routeRealm = tR
+		}
 		// 出站 body 重写：上游必须收到等价模型名。与上方 models.aliases 同一手法
 		// （解析 → 改顶层 model → 重序列化），保持单一路径、避免两套改写逻辑漂移。
 		// 解析失败时不动 body —— 那说明请求体本就不是合法 JSON，后续会按原样失败。
 		var obj map[string]any
 		if json.Unmarshal(body, &obj) == nil {
-			obj["model"] = to
+			obj["model"] = tB
 			if nb, merr := json.Marshal(obj); merr == nil {
 				body = nb
 			}
@@ -1841,7 +1876,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 「本地配额超了但还没人撞过 6004」的部署彻底不降级，等于把这条链关掉。
 				for hop := 0; hop < modelLimitDegradeHops; hop++ {
 					if d.Target == "" || activeFallbackTried[d.Target] ||
-						!h.allowedModel(realm, d.Target) || h.hiddenModel(realm, d.Target) {
+						!h.allowedModel(targetRealmFor(d.Target, realm), targetBare(d.Target)) ||
+						h.hiddenModel(targetRealmFor(d.Target, realm), targetBare(d.Target)) {
 						break
 					}
 					log.Printf("model limit degrade: %s -> %s (realm %s): %s", curModel, d.Target, realm, d.Reason)
@@ -2505,7 +2541,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		log.Printf("model fallback: %s -> %s (all accounts model quota limited, realm=%s)", curModel, to, realm)
 		applyFallback(to)
 		st.modelEff = to
-		routeRealm = realm
+		routeRealm = targetRealmFor(to, realm)
 		clear(tried)
 		resolveSticky()
 		return true
@@ -2649,9 +2685,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				continue
 			} else if to != "" && !poolQuotaPair(to) {
 				log.Printf("model fallback: %s -> %s (no account for model, 6004 blocked)", curModel, to)
+				prevRealm := routeRealm
 				if applyFallback(to) {
 					st.modelEff = to
-					routeRealm = realm
+					routeRealm = targetRealmFor(to, realm)
+					if routeRealm != prevRealm {
+						// 跨域降级（同名模型换域）：原域试过的账号（含借调号）不该继续挡住
+						// 新域的候选——tried 是按模型名索引的，同名跨域会共用同一张表。
+						clear(triedFor(curModel))
+					}
 					resolveSticky()
 					// 新模型有自己的一张 tried 表；原模型上试过的账号不会带过去。
 					accountTries = 0
@@ -2802,7 +2844,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						triedFor(from)[acct.UID] = true
 						applyFallback(to)
 						st.modelEff = to
-						routeRealm = acct.Realm()
+						routeRealm = targetRealmFor(to, acct.Realm())
 						log.Printf("model fallback: %s -> %s (free quota mark, uid=%s)", from, to, acct.UID)
 					} else {
 						// 付费线对该号不可用（自身冷却等）：跳过本号，不让它继续
@@ -3073,7 +3115,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					if to := fallbackTo(); to != "" {
 						if applyFallback(to) {
 							st.modelEff = to
-							routeRealm = activeAcctRealm
+							routeRealm = targetRealmFor(to, activeAcctRealm)
 							delete(triedFor(curModel), acct.UID)
 							releaseHeld()
 							log.Printf("model fallback: %s -> %s (6004 model rate limit, borrowed realm %s, uid=%s)", from, to, activeAcctRealm, acct.UID)
